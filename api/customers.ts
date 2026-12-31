@@ -1,4 +1,4 @@
-import { requireSession } from './_lib/auth';
+import { requireSession } from './_lib/auth.js';
 import {
   getSupabaseConfig,
   parseJsonBody,
@@ -9,7 +9,7 @@ import {
   sendSbError,
   type ApiRequest,
   type Row,
-} from './_lib/server';
+} from './_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 const SELECT = 'ma_kh,ho_ten,so_dien_thoai,email,cccd,dia_chi,ghi_chu';

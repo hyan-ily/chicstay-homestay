@@ -1,5 +1,5 @@
-import { clearSessionCookie } from '../_lib/auth';
-import { sendJson, type ApiRequest } from '../_lib/server';
+import { clearSessionCookie } from '../_lib/auth.js';
+import { sendJson, type ApiRequest } from '../_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 // POST /api/auth/logout -> xoa cookie phien (ke ca khi chua dang nhap).

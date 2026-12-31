@@ -1,5 +1,5 @@
-import { requireSession } from '../_lib/auth';
-import { getSupabaseConfig, sbFetchOne, sendJson, type ApiRequest } from '../_lib/server';
+import { requireSession } from '../_lib/auth.js';
+import { getSupabaseConfig, sbFetchOne, sendJson, type ApiRequest } from '../_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 // GET /api/auth/me -> khoi phuc phien tu cookie, tra user moi nhat tu DB.

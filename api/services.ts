@@ -1,4 +1,4 @@
-import { requireSession } from './_lib/auth';
+import { requireSession } from './_lib/auth.js';
 import {
   getSupabaseConfig,
   parseJsonBody,
@@ -8,7 +8,7 @@ import {
   sendSbError,
   type ApiRequest,
   type Row,
-} from './_lib/server';
+} from './_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 const SELECT = 'ma_dv,ten_dich_vu,nhom_dich_vu,don_vi_tinh,don_gia,thoi_diem_ap_dung,trang_thai';

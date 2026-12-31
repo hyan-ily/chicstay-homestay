@@ -1,6 +1,6 @@
 import { createHmac, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { sendJson, type ApiRequest } from './server';
+import { sendJson, type ApiRequest } from './server.js';
 
 export const SESSION_COOKIE = 'chicstay_session';
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 ngay

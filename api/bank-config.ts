@@ -1,4 +1,4 @@
-import { requireSession } from './_lib/auth';
+import { requireSession } from './_lib/auth.js';
 import {
   getSupabaseConfig,
   parseJsonBody,
@@ -6,7 +6,7 @@ import {
   sendJson,
   sendSbError,
   type ApiRequest,
-} from './_lib/server';
+} from './_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 // PUT/PATCH /api/bank-config { bankName, accountNo, accountName, bankCode }

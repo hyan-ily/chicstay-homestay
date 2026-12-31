@@ -1,5 +1,5 @@
-import { setSessionCookie, verifyPasswordScrypt, type SessionUser } from '../_lib/auth';
-import { getSupabaseConfig, parseJsonBody, sbFetchAll, sendJson, type ApiRequest, type Row } from '../_lib/server';
+import { setSessionCookie, verifyPasswordScrypt, type SessionUser } from '../_lib/auth.js';
+import { getSupabaseConfig, parseJsonBody, sbFetchAll, sendJson, type ApiRequest, type Row } from '../_lib/server.js';
 import type { ServerResponse } from 'node:http';
 
 // POST /api/auth/login { email, password } -> set cookie chicstay_session (httpOnly), tra user (khong hash).

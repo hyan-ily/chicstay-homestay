@@ -1,12 +1,12 @@
 import type { ServerResponse } from 'node:http';
-import { requireSession } from './_lib/auth';
+import { requireSession } from './_lib/auth.js';
 import {
   getSupabaseConfig,
   sbFetchAll,
   sendJson,
   type ApiRequest,
   type Row,
-} from './_lib/server';
+} from './_lib/server.js';
 
 function num(v: unknown): number {
   return v === null || v === undefined ? 0 : Number(v);
