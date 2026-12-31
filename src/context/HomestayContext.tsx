@@ -176,6 +176,11 @@ const HomestayContext = createContext<HomestayContextType | null>(null);
 
 const STORAGE_PREFIX = 'chicstay_seed2025_';
 
+// Cờ nguồn dữ liệu: mặc định 'supabase' từ GĐ 4. Chỉ khi khai báo tường minh
+// VITE_DATA_SOURCE=local mới dùng localStorage/seed như cũ (fallback offline,
+// hoặc khi GET /api/bootstrap lỗi ở chế độ supabase).
+const DATA_SOURCE = import.meta.env.VITE_DATA_SOURCE === 'local' ? 'local' : 'supabase';
+
 export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { showToast } = useToast();
 
@@ -351,6 +356,152 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     localStorage.setItem(`${STORAGE_PREFIX}bank_config`, JSON.stringify(bankConfig));
   }, [bankConfig]);
 
+  // GĐ 3b-1: epoch tăng sau khi đăng nhập qua cookie thành công để bootstrap
+  // (vốn chạy sau đăng nhập) nạp lại đúng lúc cookie đã có.
+  const [authEpoch, setAuthEpoch] = useState(0);
+
+  // Ghi phụ lên Supabase (chỉ khi VITE_DATA_SOURCE=supabase): fire-and-forget
+  // vì chữ ký hàm context là đồng bộ; lỗi mạng/API chỉ cảnh báo, state local
+  // vẫn là nguồn hiển thị cho tới lần bootstrap kế tiếp.
+  const syncSupabaseWrite = (path: string, method: string, body: unknown) => {
+    if (DATA_SOURCE !== 'supabase') return;
+    fetch(path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch((err) => console.warn(`Đồng bộ Supabase thất bại (${method} ${path}):`, err));
+  };
+
+  // GĐ 3b-2: ghi nghiệp vụ đơn lên Supabase qua RPC nguyên tử (api/bookings.ts).
+  // Chữ ký hàm context vẫn đồng bộ như cũ: state local cập nhật ngay, RPC chạy
+  // nền; khi RPC trả về thì đối soát lại bản ghi hiển thị theo dữ liệu DB
+  // (mã MaDon/MaPhieu/MaHoaDon/MaChiTiet/tiền do DB sinh). Lỗi RPC -> toast lỗi
+  // rõ ràng thay vì lặng lẽ lệch dữ liệu; bản local giữ nguyên tới lần tải lại.
+  const callBookingAction = (body: Record<string, unknown>, onOk?: (data: any) => void) => {
+    if (DATA_SOURCE !== 'supabase') return;
+    fetch('/api/bookings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+        onOk?.(data);
+      })
+      .catch((err) => {
+        console.warn(`Ghi đơn lên Supabase thất bại (${body.action}):`, err);
+        showToast(
+          `Đồng bộ Supabase thất bại: ${err?.message || 'Lỗi không xác định'}. Dữ liệu trên máy chủ chưa được ghi — hãy tải lại trang để đối soát.`,
+          'error',
+          8000
+        );
+      });
+  };
+
+  // Đối soát 1 đơn từ RPC vào state hiển thị (giữ lichSuThayDoi cục bộ vì
+  // payload RPC không kèm lịch sử; lịch sử thật nằm lich_su_thay_doi_don ở DB).
+  const applyServerBooking = (serverBooking: any) => {
+    if (!serverBooking?.MaDon) return;
+    setBookings((prev) =>
+      prev.map((b) => (b.MaDon === serverBooking.MaDon ? { ...serverBooking, lichSuThayDoi: b.lichSuThayDoi } : b))
+    );
+  };
+
+  const applyServerReceipt = (serverReceipt: any, replaceMaPhieu?: string) => {
+    if (!serverReceipt?.MaPhieu) return;
+    setPaymentReceipts((prev) => {
+      const rest = prev.filter(
+        (p) => p.MaPhieu !== serverReceipt.MaPhieu && (!replaceMaPhieu || p.MaPhieu !== replaceMaPhieu)
+      );
+      return [serverReceipt, ...rest];
+    });
+  };
+
+  const applyServerServiceItem = (serverItem: any, replaceId?: string) => {
+    if (!serverItem?.MaChiTiet) return;
+    const rest = serviceItemsRef.current.filter(
+      (it) => it.MaChiTiet !== serverItem.MaChiTiet && (!replaceId || it.id !== replaceId)
+    );
+    const next = [...rest, serverItem];
+    serviceItemsRef.current = next;
+    setServiceItems(next);
+  };
+
+  // GĐ 3b-1: khôi phục phiên từ cookie httpOnly khi mở app ở chế độ supabase.
+  // Cookie hết hạn/không hợp lệ -> ép đăng nhập lại; lỗi mạng -> giữ phiên local.
+  useEffect(() => {
+    if (DATA_SOURCE !== 'supabase') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/me');
+        if (!res.ok) {
+          if (!cancelled) setCurrentUser(null);
+          return;
+        }
+        const data = await res.json();
+        if (cancelled || !data?.user?.MaND) return;
+        const serverUser = data.user;
+        setCurrentUser((prev) => {
+          const local = users.find((u) => u.MaND === serverUser.MaND);
+          return {
+            MaND: serverUser.MaND,
+            HoTen: serverUser.HoTen,
+            Email: serverUser.Email,
+            VaiTro: serverUser.VaiTro,
+            MatKhau: prev && prev.MaND === serverUser.MaND ? prev.MatKhau : local?.MatKhau || '',
+          };
+        });
+      } catch {
+        // Lỗi mạng: giữ nguyên phiên localStorage/sessionStorage.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Chỉ chạy một lần lúc mở app; users là giá trị khởi tạo tại thời điểm đó.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // GĐ 3a (chỉ đọc): khi VITE_DATA_SOURCE=supabase, nạp dữ liệu từ
+  // GET /api/bootstrap sau khi đã đăng nhập (cookie hợp lệ).
+  // Lỗi mạng/401/500 -> giữ nguyên dữ liệu localStorage/seed đã khởi tạo ở
+  // trên nên app không bao giờ trắng màn hình.
+  // users KHÔNG được thay thế (bootstrap không chứa mật khẩu).
+  useEffect(() => {
+    if (DATA_SOURCE !== 'supabase') return;
+    if (!currentUser) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/bootstrap');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (cancelled) return;
+        if (!Array.isArray(data?.rooms) || !Array.isArray(data?.bookings)) {
+          throw new Error('Định dạng dữ liệu /api/bootstrap không hợp lệ');
+        }
+        setRooms(data.rooms);
+        if (Array.isArray(data.customers)) setCustomers(data.customers);
+        if (Array.isArray(data.services)) setServices(data.services);
+        setBookings(data.bookings);
+        if (Array.isArray(data.serviceItems)) setServiceItems(data.serviceItems);
+        if (Array.isArray(data.paymentReceipts)) setPaymentReceipts(data.paymentReceipts);
+        if (Array.isArray(data.invoices)) setInvoices(data.invoices);
+        if (data.bankConfig) setBankConfig(data.bankConfig);
+      } catch (err) {
+        console.warn(
+          'Không tải được dữ liệu Supabase qua /api/bootstrap, tiếp tục dùng dữ liệu local:',
+          err,
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, authEpoch]);
+
   // ============================================================================
   // NGHIỆP VỤ 1: TỰ ĐỘNG HỦY ĐƠN QUÁ HẠN ĐẶT CỌC 12 GIỜ & GIẢI PHÓNG PHÒNG
   // ============================================================================
@@ -435,11 +586,32 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Auth methods
   const login = (email: string, pass: string): boolean => {
     const user = users.find((u) => u.Email.toLowerCase() === email.trim().toLowerCase() && u.MatKhau === pass);
-    if (user) {
-      setCurrentUser(user);
-      return true;
+    if (!user) {
+      return false;
     }
-    return false;
+    setCurrentUser(user);
+    if (DATA_SOURCE === 'supabase') {
+      // Xác thực thật với máy chủ (scrypt + cookie httpOnly). Cổng đồng bộ
+      // phía trên giữ nguyên để không đổi chữ ký hàm; nếu máy chủ từ chối
+      // thì hủy phiên vừa mở và báo lỗi.
+      fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), password: pass }),
+      })
+        .then((res) => {
+          if (res.ok) {
+            setAuthEpoch((e) => e + 1);
+          } else {
+            setCurrentUser(null);
+            showToast('Đăng nhập máy chủ thất bại. Vui lòng thử lại!', 'error');
+          }
+        })
+        .catch((err) => {
+          console.warn('Không xác thực được với máy chủ Supabase, tiếp tục phiên local:', err);
+        });
+    }
+    return true;
   };
 
   const logout = () => {
@@ -448,6 +620,9 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       localStorage.removeItem(`${STORAGE_PREFIX}current_user`);
     } catch {}
+    if (DATA_SOURCE === 'supabase') {
+      fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    }
   };
 
   const register = (hoTen: string, email: string, matKhau: string, vaiTro: 'Quản lý' | 'Admin' = 'Quản lý'): boolean => {
@@ -474,6 +649,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const updateBankConfig = (config: BankConfig) => {
     setBankConfig(config);
+    syncSupabaseWrite('/api/bank-config', 'PUT', config);
   };
 
   // Check Room Availability
@@ -692,6 +868,54 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return updated;
     });
 
+    // GĐ 3b-2: ghi nguyên tử lên Supabase (khách mới + đơn + giữ phòng + lịch sử).
+    // DB tự sinh MaDon/MaKH: khi RPC trả về thì đổi mã hiển thị cục bộ sang mã DB.
+    callBookingAction(
+      {
+        action: 'create',
+        maKH: data.newCustomer ? undefined : targetMaKH,
+        newCustomer: data.newCustomer
+          ? {
+              HoTen: data.newCustomer.hoTen,
+              SoDienThoai: data.newCustomer.soDienThoai,
+              CCCD: data.newCustomer.cccd,
+              Email: data.newCustomer.email,
+              DiaChi: data.newCustomer.diaChi,
+              GhiChu: data.newCustomer.ghiChu,
+            }
+          : undefined,
+        maPhong: data.maPhong,
+        ngayNhanPhong: data.ngayNhanPhong,
+        ngayTraPhong: data.ngayTraPhong,
+        soKhach: data.soKhach,
+        yeuCauDacBiet: data.yeuCauDacBiet,
+        maDonGoc: data.maDonGoc,
+        tyLeUuDaiApDung: tier.discountRate,
+        hangThanhVienApDung: tier.name,
+      },
+      (d) => {
+        const serverMaDon: string | undefined = d?.booking?.MaDon;
+        const serverMaKH: string | undefined = d?.customer?.MaKH || d?.booking?.MaKH;
+        if (serverMaKH && data.newCustomer && serverMaKH !== targetMaKH) {
+          setCustomers((prev) => prev.map((c) => (c.MaKH === targetMaKH ? d.customer : c)));
+          setBookings((prev) => prev.map((b) => (b.MaDon === maDon ? { ...b, MaKH: serverMaKH } : b)));
+        }
+        if (serverMaDon && serverMaDon !== maDon) {
+          setBookings((prev) =>
+            prev.map((b) => {
+              if (b.MaDon === maDon) return { ...b, MaDon: serverMaDon };
+              if (b.MaDonTaiTao === maDon) return { ...b, MaDonTaiTao: serverMaDon };
+              return b;
+            })
+          );
+          setServiceItems((prev) => prev.map((it) => (it.MaDon === maDon ? { ...it, MaDon: serverMaDon } : it)));
+          setPaymentReceipts((prev) => prev.map((p) => (p.MaDon === maDon ? { ...p, MaDon: serverMaDon } : p)));
+          setInvoices((prev) => prev.map((h) => (h.MaDon === maDon ? { ...h, MaDon: serverMaDon } : h)));
+        }
+        applyServerBooking(d?.booking);
+      }
+    );
+
     const discountInfo =
       discountAmount > 0
         ? ` Đã áp dụng ưu đãi hạng ${tier.name} (-${tier.discountRate * 100}%: ${formatVND(discountAmount)}).`
@@ -792,6 +1016,22 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setRooms((prev) =>
       prev.map((r) => (r.MaPhong === booking.MaPhong ? { ...r, TrangThaiPhong: 'Đã được đặt' } : r))
+    );
+
+    // GĐ 3b-2: RPC cập nhật đơn + tạo phiếu cọc nguyên tử; DB sinh MaPhieu.
+    callBookingAction(
+      {
+        action: 'confirm-deposit',
+        maDon,
+        phuongThuc,
+        soTien: validatedAmount,
+        maGiaoDich,
+        ghiChu,
+      },
+      (d) => {
+        applyServerReceipt(d?.receipt, receipt?.MaPhieu);
+        applyServerBooking(d?.booking);
+      }
     );
 
     const message = validatedAmount > 0
@@ -1096,6 +1336,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setRooms((prev) =>
         prev.map((r) => (r.MaPhong === booking.MaPhong ? { ...r, TrangThaiPhong: 'Sẵn sàng' } : r))
       );
+      callBookingAction({ action: 'cancel', maDon, lyDo: reasonText }, (d) => applyServerBooking(d?.booking));
       return { success: true, message: `Đã hủy đơn ${maDon}. Phòng được giải phóng. Không phát sinh hoàn cọc.`, eligibleForRefund: false };
     }
 
@@ -1129,6 +1370,8 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           : r
       )
     );
+
+    callBookingAction({ action: 'cancel', maDon, lyDo: reasonText }, (d) => applyServerBooking(d?.booking));
 
     if (eligible) {
       return {
@@ -1191,6 +1434,15 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
+    // GĐ 3b-2: RPC lập phiếu Hoàn cọc (chỉ khi đủ điều kiện 48h) + cập nhật đơn.
+    callBookingAction(
+      { action: 'refund', maDon, maGiaoDichHoan, ghiChu },
+      (d) => {
+        applyServerReceipt(d?.receipt, refundReceipt.MaPhieu);
+        applyServerBooking(d?.booking);
+      }
+    );
+
     return {
       success: true,
       message: `Đã lập phiếu Hoàn cọc ${maPhieu} (${booking.DaThu.toLocaleString('vi-VN')} ₫). Trạng thái thanh toán: Đã hoàn tiền.`,
@@ -1211,6 +1463,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     let extraServiceFee = 0;
+    let createdD008ItemId: string | undefined;
     const alreadyHasD008 = serviceItemsRef.current.some(
       (it) => it.MaDon === maDon && it.MaDV === 'D008' && it.SoLuong > 0 && it.TrangThaiThucHien !== 'Đã hủy'
     );
@@ -1235,6 +1488,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         TrangThaiThucHien: 'Đã hoàn thành',
       };
       commitServiceItems((prev) => [...prev, newServiceItem]);
+      createdD008ItemId = newServiceItem.id;
     }
 
     const newTienDichVu = booking.TienDichVu + extraServiceFee;
@@ -1259,6 +1513,12 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRooms((prev) =>
       prev.map((r) => (r.MaPhong === booking.MaPhong ? { ...r, TrangThaiPhong: 'Đang sử dụng' } : r))
     );
+
+    // GĐ 3b-2: RPC cập nhật đơn + phòng + dòng D008 nguyên tử.
+    callBookingAction({ action: 'check-in', maDon, applyEarlyFee }, (d) => {
+      applyServerServiceItem(d?.serviceItem, createdD008ItemId);
+      applyServerBooking(d?.booking);
+    });
 
     return {
       success: true,
@@ -1477,6 +1737,30 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       prev.map((r) => (r.MaPhong === booking.MaPhong ? { ...r, TrangThaiPhong: 'Chờ dọn phòng' } : r))
     );
 
+    // GĐ 3b-2: RPC check-out nguyên tử (D009 + phiếu tất toán + hóa đơn + trả phòng).
+    callBookingAction(
+      {
+        action: 'check-out',
+        maDon,
+        phuongThuc,
+        maGiaoDich,
+        applyLateFee,
+        settlementAmount: soConPhaiThu > 0 ? settlementAmount : 0,
+        ghiChu,
+      },
+      (d) => {
+        applyServerServiceItem(d?.serviceItem, lateItem?.id);
+        applyServerReceipt(d?.receipt, receipt?.MaPhieu);
+        if (d?.invoice?.MaHoaDon) {
+          setInvoices((prev) => {
+            const rest = prev.filter((h) => h.MaHoaDon !== d.invoice.MaHoaDon && h.MaHoaDon !== maHoaDon);
+            return [d.invoice, ...rest];
+          });
+        }
+        applyServerBooking(d?.booking);
+      }
+    );
+
     return {
       success: true,
       message: `Tất toán và Check-out thành công!${receipt ? ` Đã lập phiếu tất toán ${receipt.MaPhieu}.` : ''} Đã lập hóa đơn ${maHoaDon}. Phòng chuyển sang "Chờ dọn phòng".${tierUpgrade ? ` (${tierUpgrade.message})` : ''}`,
@@ -1524,6 +1808,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       TrangThai: 'Đang hoạt động',
     };
     setServices((prev) => [...prev, newService]);
+    syncSupabaseWrite('/api/services', 'POST', newService);
     return { success: true, message: `Đã thêm mới dịch vụ ${newService.TenDichVu} (Mã: ${maDV}).` };
   };
 
@@ -1560,6 +1845,18 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           : s
       )
     );
+    if (DATA_SOURCE === 'supabase') {
+      const existingSvc = services.find((s) => s.MaDV === maDV);
+      if (existingSvc) {
+        const mergedSvc: DichVu = {
+          ...existingSvc,
+          ...data,
+          TenDichVu: data.TenDichVu !== undefined ? data.TenDichVu.trim() : existingSvc.TenDichVu,
+          DonViTinh: data.DonViTinh !== undefined ? data.DonViTinh.trim() : existingSvc.DonViTinh,
+        };
+        syncSupabaseWrite(`/api/services?id=${encodeURIComponent(maDV)}`, 'PUT', mergedSvc);
+      }
+    }
     return { success: true, message: `Cập nhật dịch vụ ${maDV} thành công!` };
   };
 
@@ -1574,6 +1871,16 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return s;
       })
     );
+    if (DATA_SOURCE === 'supabase') {
+      const currentSvc = services.find((s) => s.MaDV === maDV);
+      if (currentSvc) {
+        const nextTrangThai = currentSvc.TrangThai === 'Đang hoạt động' ? 'Ngừng hoạt động' : 'Đang hoạt động';
+        syncSupabaseWrite(`/api/services?id=${encodeURIComponent(maDV)}`, 'PUT', {
+          ...currentSvc,
+          TrangThai: nextTrangThai,
+        });
+      }
+    }
     return {
       success: true,
       message: `Dịch vụ ${maDV} đã chuyển sang trạng thái "${nextStatus}".`,
@@ -1664,6 +1971,12 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const next = commitServiceItems((prev) => [...prev, newItem]);
     recalcBookingTotals(maDon, next);
 
+    // GĐ 3b-2: RPC thêm chi_tiet_dich_vu (DB sinh MaChiTiet CTxxxxx + snapshot giá).
+    callBookingAction({ action: 'add-service', maDon, maDV, soLuong, ghiChu }, (d) => {
+      applyServerServiceItem(d?.serviceItem, newItem.id);
+      applyServerBooking(d?.booking);
+    });
+
     return {
       success: true,
       message: `Đã thêm dịch vụ "${service.TenDichVu}" (${soLuong} ${service.DonViTinh}) vào đơn ${maDon}.`,
@@ -1707,6 +2020,10 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       prev.map((x) => (x.id === id ? { ...x, SoLuong: soLuong, ThanhTien: soLuong * x.DonGiaTaiThoiDiem } : x))
     );
     recalcBookingTotals(item.MaDon, next);
+    callBookingAction({ action: 'update-service-quantity', id, soLuong }, (d) => {
+      applyServerServiceItem(d?.serviceItem, id);
+      applyServerBooking(d?.booking);
+    });
     return { success: true, message: `Đã cập nhật số lượng "${item.TenDichVu}" thành ${soLuong}.` };
   };
 
@@ -1771,6 +2088,11 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         prev.map((b) => (b.MaDon === item.MaDon ? { ...b, lichSuThayDoi: [historyLog, ...(b.lichSuThayDoi || [])] } : b))
       );
 
+      callBookingAction({ action: 'cancel-service', id, lyDoHuy }, (d) => {
+        applyServerServiceItem(d?.serviceItem, id);
+        applyServerBooking(d?.booking);
+      });
+
       return {
         success: true,
         message: `Đã hủy dịch vụ "${item.TenDichVu}" (đơn ${item.MaDon}). Trạng thái cập nhật thành "Đã hủy" (miễn phí 100%).`,
@@ -1814,6 +2136,11 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setBookings((prev) =>
         prev.map((b) => (b.MaDon === item.MaDon ? { ...b, lichSuThayDoi: [historyLog, ...(b.lichSuThayDoi || [])] } : b))
       );
+
+      callBookingAction({ action: 'cancel-service', id, lyDoHuy: cleanReason }, (d) => {
+        applyServerServiceItem(d?.serviceItem, id);
+        applyServerBooking(d?.booking);
+      });
 
       return {
         success: true,
@@ -1868,6 +2195,11 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
     // Tính lại TienDichVu, TongTien, ConLai (dịch vụ 'Đã hủy' không tính tiền)
     recalcBookingTotals(item.MaDon, next);
+
+    callBookingAction({ action: 'update-service-status', id, newStatus }, (d) => {
+      applyServerServiceItem(d?.serviceItem, id);
+      applyServerBooking(d?.booking);
+    });
 
     return {
       success: true,
@@ -1925,6 +2257,24 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     setCustomers((prev) => [...prev, newCustomer]);
+    if (DATA_SOURCE === 'supabase') {
+      // Server tự sinh/chốt MaKH nguyên tử từ DB (body.MaKH chỉ là gợi ý);
+      // nếu máy chủ đổi mã thì đồng bộ lại mã hiển thị trong danh sách.
+      fetch('/api/customers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newCustomer),
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json().catch(() => ({}));
+          const serverMaKH: string | undefined = data?.customer?.MaKH;
+          if (serverMaKH && serverMaKH !== maKH) {
+            setCustomers((prev) => prev.map((c) => (c.MaKH === maKH ? { ...c, MaKH: serverMaKH } : c)));
+          }
+        })
+        .catch((err) => console.warn('Đồng bộ khách hàng mới lên Supabase thất bại:', err));
+    }
     return { success: true, message: `Tạo hồ sơ khách hàng ${newCustomer.HoTen} (${maKH}) thành công!`, maKH };
   };
 
@@ -1996,6 +2346,7 @@ export const HomestayProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     setCustomers((prev) => prev.map((c) => (c.MaKH === maKH ? updatedCustomer : c)));
+    syncSupabaseWrite(`/api/customers?id=${encodeURIComponent(maKH)}`, 'PUT', updatedCustomer);
     return { success: true, message: `Cập nhật thông tin khách hàng ${maKH} thành công!` };
   };
 
